@@ -21,8 +21,8 @@ export interface AuthState {
 }
 export interface AuthHost {
   ready(): boolean;
-  /** Stop the old process (including device-code polling), then start a fresh one. */
-  resetSession(): Promise<void>;
+  /** Replace this connection's process, if it has not already been replaced. */
+  resetSession(rpc: MessageConnection): Promise<void>;
   status?(status: CopilotStatus | undefined): void;
   notice(message: string): void;
   openUrl(url: string): Promise<void>;
@@ -33,6 +33,8 @@ export interface AuthTimeouts {
   rpcMs: number;
   deviceAuthorizationMs: number;
 }
+
+type CancellationReason = "connection-change" | "abandon" | "timeout";
 
 interface Operation {
   timer?: ReturnType<typeof setTimeout>;
@@ -83,7 +85,7 @@ export class CopilotAuth {
   }) {}
 
   attach(rpc: MessageConnection): () => void {
-    this.cancel(false);
+    this.cancel("connection-change");
     this.rpc = rpc;
     this.authentication = "unknown";
     this.serverStatus = undefined;
@@ -122,7 +124,7 @@ export class CopilotAuth {
       catch {
         if (this.current(op)) {
           this.host.notice("Could not open the Copilot sign-in page. Please try signing in again.");
-          this.cancel();
+          this.cancel("abandon");
         }
       }
       return { success: true };
@@ -131,7 +133,7 @@ export class CopilotAuth {
       status.dispose();
       showDocument.dispose();
       if (this.rpc === rpc) {
-        this.cancel(false);
+        this.cancel("connection-change");
         this.rpc = undefined;
         this.serverStatus = undefined;
         this.authentication = "unknown";
@@ -172,18 +174,18 @@ export class CopilotAuth {
       const command = result.command;
       op.modal = this.host.showCode(result.userCode, () => {
         if (this.current(op) && !op.executing) void this.execute(op, command);
-      }, () => { if (this.current(op)) this.cancel(); });
+      }, () => { if (this.current(op)) this.cancel("abandon"); });
     } catch {
       if (this.current(op)) {
         this.host.notice("Copilot sign-in failed. Please try again.");
-        this.cancel();
+        this.cancel("abandon");
       }
     }
   }
 
   async signOut(): Promise<void> {
     const action = ++this.action;
-    this.cancel();
+    this.cancel("abandon");
     const rpc = await this.available();
     if (!rpc || action !== this.action) return;
     const op: Operation = { rpc, cancellation: new CancellationTokenSource(), executing: false, signIn: false };
@@ -211,7 +213,7 @@ export class CopilotAuth {
     } catch {
       if (this.current(op)) {
         this.host.notice("Copilot sign-in failed or expired. Please try again.");
-        this.cancel();
+        this.cancel("abandon");
       }
     } finally { this.finish(op); }
   }
@@ -223,7 +225,7 @@ export class CopilotAuth {
       this.host.notice(op.signIn
         ? "Copilot sign-in failed or expired. Please try again."
         : "Copilot sign-out failed. Please try again.");
-      this.cancel(true, true);
+      this.cancel("timeout");
     }, milliseconds);
   }
 
@@ -259,7 +261,7 @@ export class CopilotAuth {
     this.connectionChanged();
   }
 
-  private cancel(retire = true, timedOut = false): void {
+  private cancel(reason: CancellationReason): void {
     const op = this.operation;
     if (!op) return;
     this.operation = undefined;
@@ -268,17 +270,18 @@ export class CopilotAuth {
     op.cancellation.cancel();
     op.cancellation.dispose();
     op.modal?.close();
-    if (timedOut) {
+    if (reason === "timeout") {
       // Never trust late responses or status from this process, even if restart fails.
       this.rpc = undefined;
       this.authentication = "unknown";
       this.serverStatus = undefined;
       this.host.status?.(undefined);
     }
-    if (retire && (op.signIn || timedOut) && !this.retiring) {
-      // Legacy signIn starts polling before executeCommand and ignores RPC
-      // cancellation. Only terminating that process reliably abandons the flow.
-      this.retiring = Promise.resolve().then(() => this.host.resetSession()).catch(() => {
+    // A connection change already retires the process. Otherwise, timeouts
+    // make the connection untrustworthy, and sign-in polling ignores cancellation.
+    const needsRestart = reason === "timeout" || (reason === "abandon" && op.signIn);
+    if (needsRestart && !this.retiring) {
+      this.retiring = Promise.resolve().then(() => this.host.resetSession(op.rpc)).catch(() => {
         this.host.notice("Copilot server could not restart. Reload the plugin before signing in again.");
       }).finally(() => {
         this.retiring = undefined;

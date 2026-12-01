@@ -126,21 +126,72 @@ describe("Copilot server lifecycle (mock process, real JSON-RPC streams)", () =>
     await f.manager.start();
     assert.equal(ready, 2);
   });
-  it("can retire an authentication session and start a fresh process after it exits", async () => {
+  it("coalesces restart requests for one connection and ignores them once replaced", async () => {
     const f = fixture();
     await f.manager.start();
     const old = f.manager.connection;
-    await f.manager.stop();
+    assert.ok(old);
+    const restarting = f.manager.restart(old);
+    assert.equal(f.manager.connection, undefined);
+    await f.manager.restart(old);
+    const replacement = f.manager.connection;
+    assert.ok(replacement);
+    assert.notEqual(replacement, old);
+    await restarting;
+    await f.manager.restart(old);
+    assert.equal(f.manager.connection, replacement);
     assert.ok(f.children[0].stdin.destroyed);
-    await f.manager.start();
     assert.equal(f.children.length, 2);
-    assert.ok(f.manager.connection);
-    assert.notEqual(f.manager.connection, old);
     await until(() => f.messages.length === 8);
     assert.deepEqual(f.messages.map(message => message.method), [
       "initialize", "initialized", "workspace/didChangeConfiguration", "shutdown", "exit",
       "initialize", "initialized", "workspace/didChangeConfiguration",
     ]);
+  });
+  it("shares the replacement with a restart requested from connection cleanup", async () => {
+    let nestedRestart: Promise<void> | undefined;
+    const f = fixture({ configureConnection: rpc => () => {
+      nestedRestart ??= f.manager.restart(rpc).then(() => {
+        assert.ok(f.manager.connection);
+        assert.notEqual(f.manager.connection, rpc);
+      });
+    } });
+    await f.manager.start();
+    const old = f.manager.connection;
+    assert.ok(old);
+    await f.manager.restart(old);
+    assert.ok(nestedRestart);
+    await nestedRestart;
+    assert.equal(f.children.length, 2);
+  });
+  it("does not replace a connection after unload cancels a requested restart", async () => {
+    const f = fixture();
+    await f.manager.start();
+    const old = f.manager.connection;
+    assert.ok(old);
+    const restarting = f.manager.restart(old);
+    await f.manager.stop();
+    await restarting;
+    await f.manager.restart(old);
+    assert.equal(f.children.length, 1);
+    assert.equal(f.manager.connection, undefined);
+    assert.deepEqual(f.failures, []);
+  });
+  it("releases the connection once when cleanup requests a stop during restart", async () => {
+    let releases = 0;
+    let stopping: Promise<void> | undefined;
+    const f = fixture({ configureConnection: () => () => {
+      if (++releases === 1) stopping = f.manager.stop();
+    } });
+    await f.manager.start();
+    const old = f.manager.connection;
+    assert.ok(old);
+    await f.manager.restart(old);
+    assert.ok(stopping);
+    await stopping;
+    assert.equal(releases, 1);
+    assert.equal(f.children.length, 1);
+    assert.equal(f.manager.connection, undefined);
   });
   it("does not spawn if unloaded during discovery", async () => {
     const f = fixture();
@@ -223,16 +274,21 @@ describe("Copilot server lifecycle (mock process, real JSON-RPC streams)", () =>
     assert.equal(f.manager.connection, undefined);
     assert.deepEqual(f.children.map(child => child.kills), [[], []]);
   });
-  it("handles a process spawn error without a restart loop", async () => {
-    const f = fixture({ hangInitialize: true });
-    const starting = f.manager.start();
-    await until(() => f.children.length === 1);
-    f.children[0].emit("error", new Error("ENOENT"));
-    await starting;
-    await until(() => f.failures.length > 0);
-    assert.equal(f.manager.connection, undefined);
-    assert.equal(f.children.length, 1);
-  });
+  for (const failure of ["process", "transport"] as const) {
+    it(`reports ${failure} failure instead of the interrupted initialization step`, async () => {
+      const f = fixture({ hangInitialize: true });
+      const starting = f.manager.start();
+      await until(() => f.messages.some(message => message.method === "initialize"));
+      const child = f.children[0];
+      if (failure === "process") child.emit("error", new Error("ENOENT"));
+      else (child.stdout as PassThrough).end();
+      await starting;
+      assert.equal(f.failures.length, 1);
+      assert.match(f.failures[0], failure === "process" ? /could not start/ : /connection failed/);
+      assert.equal(f.manager.connection, undefined);
+      assert.equal(f.children.length, 1);
+    });
+  }
   it("does not restart after unload races with a crash", async () => {
     const f = fixture();
     await f.manager.start();

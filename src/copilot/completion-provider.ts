@@ -8,10 +8,15 @@ export interface CompletionTransportOptions {
   /** Retire the transport before using it again: a timed-out write may still arrive. */
   onStalled?(rpc: MessageConnection): void;
 }
+interface DocumentSnapshot {
+  readonly text: string;
+  readonly version: number;
+}
+
 interface DocumentSession {
   rpc: MessageConnection;
   queue: Promise<unknown>;
-  document?: { text: string; version: number };
+  document?: DocumentSnapshot;
   retired: boolean;
   cancelled: Promise<never>;
   cancel(): void;
@@ -86,18 +91,22 @@ export class CopilotCompletionProvider implements CompletionProvider {
   }
 
   /** Independent document changes also invalidate completion snapshots. */
-  sync(context: CompletionContext): Promise<void> {
-    return this.syncContext(context, () => true);
-  }
-
-  private async syncContext(context: CompletionContext, fresh: () => boolean): Promise<void> {
+  async sync(context: CompletionContext): Promise<void> {
     const revision = ++this.revision;
-    if (this.closed || !this.enabled()) return;
+    if (!this.isCurrentRevision(revision)) return;
     const session = this.currentSession();
     if (!session) return;
     const text = normalizeNewlines(context.prefix) + normalizeNewlines(context.suffix);
-    await this.enqueue(session, async () => {
-      if (this.closed || !this.enabled() || !fresh() || revision !== this.revision) return;
+    await this.syncDocument(session, text, () => this.isCurrentRevision(revision)).catch(() => {});
+  }
+
+  private isCurrentRevision(revision: number): boolean {
+    return !this.closed && this.enabled() && revision === this.revision;
+  }
+
+  private syncDocument(session: DocumentSession, text: string, isFresh: () => boolean): Promise<DocumentSnapshot | undefined> {
+    return this.enqueue(session, async () => {
+      if (!isFresh()) return;
       const previous = session.document;
       if (!previous) {
         await this.write(session, "textDocument/didOpen", {
@@ -119,18 +128,23 @@ export class CopilotCompletionProvider implements CompletionProvider {
         });
         if (!session.retired) session.document = { text, version };
       }
-    }).catch(() => {});
+      return session.document;
+    });
   }
 
   async focus(): Promise<void> {
     if (this.closed || !this.enabled()) return;
     const session = this.currentSession();
     if (!session) return;
-    await this.enqueue(session, async () => {
-      if (!this.closed && this.enabled() && session.document) {
+    await this.focusSession(session, () => !this.closed && this.enabled()).catch(() => {});
+  }
+
+  private focusSession(session: DocumentSession, isFresh: () => boolean): Promise<void> {
+    return this.enqueue(session, async () => {
+      if (isFresh() && session.document) {
         await this.write(session, "textDocument/didFocus", { textDocument: { uri: this.uri } });
       }
-    }).catch(() => {});
+    });
   }
 
   async complete(context: CompletionContext, signal: AbortSignal): Promise<string | null> {
@@ -146,20 +160,24 @@ export class CopilotCompletionProvider implements CompletionProvider {
     controller.signal.addEventListener("abort", abort, { once: true });
     signal.addEventListener("abort", forwardAbort, { once: true });
     const request = async (): Promise<string | null> => {
-      const revision = this.revision + 1;
-      await this.syncContext(context, () => !controller.signal.aborted);
-      if (controller.signal.aborted) return null;
-      await this.focus();
-      if (controller.signal.aborted || this.closed || !this.enabled() || revision !== this.revision) return null;
+      const revision = ++this.revision;
       const session = this.currentSession();
-      const document = session?.document;
-      if (!session || !document || document.text !== normalizeNewlines(context.prefix) + normalizeNewlines(context.suffix)) return null;
+      if (!session) return null;
+      const prefix = normalizeNewlines(context.prefix);
+      const isFresh = () => !controller.signal.aborted && this.isCurrentRevision(revision);
+      const document = await this.syncDocument(session, prefix + normalizeNewlines(context.suffix), isFresh);
+      if (!document) return null;
+      const isCurrentSnapshot = () => isFresh() && !session.retired
+        && session.document === document && session.rpc === this.connection();
+      if (!isCurrentSnapshot()) return null;
+      await this.focusSession(session, isCurrentSnapshot);
+      if (!isCurrentSnapshot()) return null;
       const response = await Promise.race([session.rpc.sendRequest<unknown>("textDocument/inlineCompletion", {
         textDocument: { uri: this.uri, version: document.version },
-        position: positionAt(normalizeNewlines(context.prefix), normalizeNewlines(context.prefix).length),
+        position: positionAt(prefix, prefix.length),
         context: { triggerKind: 2 }, formattingOptions: this.formatting(),
       }, token.token), session.cancelled]);
-      if (controller.signal.aborted || this.closed || !this.enabled() || revision !== this.revision || session.retired || session.document !== document || session.rpc !== this.connection()) return null;
+      if (!isCurrentSnapshot()) return null;
       const items = (response as { items?: unknown[] } | null)?.items;
       if (!Array.isArray(items)) return null;
       for (const item of items) {

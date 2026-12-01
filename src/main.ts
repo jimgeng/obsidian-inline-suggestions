@@ -42,11 +42,9 @@ export default class InlineSuggestionsPlugin extends Plugin {
       },
       enabled,
       { onStalled: rpc => {
-        if (this.server?.connection === rpc && !this.unloaded) {
-          void this.server.stop()
-            .then(() => { if (!this.unloaded) return this.server?.start(); })
-            .catch(() => { if (!this.unloaded) new Notice("Copilot server could not restart. Reload the plugin to try again.", 7000); });
-        }
+        void this.server?.restart(rpc).catch(() => {
+          if (!this.unloaded) new Notice("Copilot server could not restart. Reload the plugin to try again.", 7000);
+        });
       } },
     ), view => {
       const info = view.state.field(editorInfoField, false);
@@ -109,10 +107,7 @@ export default class InlineSuggestionsPlugin extends Plugin {
     statusBar.setText("Copilot: starting…");
     auth = new CopilotAuth({
       ready: () => !!this.server?.connection && !this.unloaded,
-      resetSession: async () => {
-        await this.server?.stop();
-        if (!this.unloaded) await this.server?.start();
-      },
+      resetSession: async rpc => this.server?.restart(rpc),
       notice: message => { if (!this.unloaded) new Notice(message, 7000); },
       openUrl: async url => { window.open(url, "_blank", "noopener,noreferrer"); },
       showCode: (code, proceed, cancel) => {

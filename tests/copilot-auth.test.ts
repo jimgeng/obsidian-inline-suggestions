@@ -13,7 +13,7 @@ async function until(predicate: () => boolean): Promise<void> {
   }
   assert.fail("Timed out waiting for authentication event");
 }
-function fixture(resetSession: () => Promise<void> = async () => {}, openUrl?: (url: string) => Promise<void>, timeouts?: AuthTimeouts) {
+function fixture(resetSession: (rpc: MessageConnection) => Promise<void> = async () => {}, openUrl?: (url: string) => Promise<void>, timeouts?: AuthTimeouts) {
   const a = new PassThrough(), b = new PassThrough();
   const rpc = createMessageConnection(new StreamMessageReader(a), new StreamMessageWriter(b));
   const peer = createMessageConnection(new StreamMessageReader(b), new StreamMessageWriter(a));
@@ -360,14 +360,15 @@ describe("Copilot authentication (mock server, real JSON-RPC connection)", () =>
 
   for (const method of ["signIn", "signOut"] as const) {
     it(`times out ignored ${method}, retires the session and rejects late authentication`, async () => {
-      let resets = 0, release!: (value: unknown) => void;
-      const f = fixture(async () => { resets++; }, undefined, { rpcMs: 25, deviceAuthorizationMs: 100 });
+      const resetConnections: MessageConnection[] = [];
+      let release!: (value: unknown) => void;
+      const f = fixture(async rpc => { resetConnections.push(rpc); }, undefined, { rpcMs: 25, deviceAuthorizationMs: 100 });
       await f.peer.sendNotification("didChangeStatus", { kind: "Normal" });
       await until(() => f.auth.canComplete);
       f.peer.onRequest(method, () => new Promise(resolve => { release = resolve; }));
       await f.auth[method]();
-      await until(() => resets === 1 && !f.auth.state.pending);
-      assert.equal(f.auth.state.pending, false);
+      await until(() => !f.auth.state.pending);
+      assert.deepEqual(resetConnections, [f.rpc]);
       assert.equal(f.auth.state.available, false);
       assert.equal(f.auth.canComplete, false);
       assert.equal(f.auth.state.authentication, "unknown");

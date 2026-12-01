@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, it } from "mocha";
-import { createMessageConnection, StreamMessageReader, StreamMessageWriter, ResponseError } from "vscode-jsonrpc/node";
+import { createMessageConnection, MessageConnection, StreamMessageReader, StreamMessageWriter, ResponseError } from "vscode-jsonrpc/node";
 import { CopilotCompletionProvider } from "../src/copilot/completion-provider";
 import { CopilotAuth } from "../src/copilot/auth";
 
@@ -33,6 +33,19 @@ function fixture() {
   return { rpc, peer, provider, calls, setReady(value: boolean) { ready = value; }, setFormatting(value: typeof formatting) { formatting = value; } };
 }
 const signal = () => new AbortController().signal;
+
+// Hold the write promise without delivering the intercepted notification.
+function holdNotification(rpc: MessageConnection, method: string) {
+  const send = rpc.sendNotification.bind(rpc);
+  let settle: (() => void) | undefined;
+  rpc.sendNotification = ((name: unknown, ...args: unknown[]) => name === method
+    ? new Promise<void>(resolve => { settle = resolve; })
+    : Reflect.apply(send, rpc, [name, ...args])) as typeof rpc.sendNotification;
+  return {
+    started: () => settle !== undefined,
+    settle() { assert.ok(settle); settle(); },
+  };
+}
 
 describe("Copilot completion provider (real JSON-RPC, mock server)", () => {
   it("gates context on real auth state without suppressing document cleanup", async () => {
@@ -194,6 +207,29 @@ describe("Copilot completion provider (real JSON-RPC, mock server)", () => {
     assert.equal(second.calls[0]!.params.textDocument.text, "abc");
     await provider.close();
   });
+  it("does not focus a replacement document on behalf of an old completion", async () => {
+    const first = fixture(), replacement = fixture();
+    let connection = first.rpc;
+    const provider = new CopilotCompletionProvider(() => connection, () => ({ tabSize: 2, insertSpaces: true }));
+    const context = { prefix: "same text", suffix: "" };
+    const oldOpen = holdNotification(first.rpc, "textDocument/didOpen");
+    const oldCompletion = provider.complete(context, signal());
+    await until(oldOpen.started);
+
+    connection = replacement.rpc;
+    await provider.sync(context);
+    assert.equal(await oldCompletion, null);
+    oldOpen.settle();
+    await until(() => replacement.calls.length > 0);
+    assert.deepEqual(replacement.calls.map(call => call.method), ["textDocument/didOpen"]);
+
+    assert.equal(await provider.complete(context, signal()), "next");
+    assert.deepEqual(replacement.calls.map(call => call.method), [
+      "textDocument/didOpen", "textDocument/didFocus", "textDocument/inlineCompletion",
+    ]);
+    await provider.close();
+  });
+
   it("invalidates a completion as soon as a newer sync starts, even when its write blocks", async () => {
     const f = fixture();
     let respond!: (value: unknown) => void;
@@ -222,33 +258,45 @@ describe("Copilot completion provider (real JSON-RPC, mock server)", () => {
     release({ items: [{ insertText: "stale", range: { start: { line: 0, character: 1 }, end: { line: 0, character: 1 } } }] });
     assert.equal(await result, null);
   });
-  for (const method of ["textDocument/didOpen", "textDocument/didChange", "textDocument/didFocus", "textDocument/didClose"]) {
+  for (const method of ["textDocument/didOpen", "textDocument/didChange", "textDocument/didFocus"]) {
     it(`retires a blocked ${method} write and recovers only on a replacement connection`, async () => {
-      const first = fixture(), second = fixture();
+      const first = fixture(), replacement = fixture();
       let connection = first.rpc;
-      let stalled = 0;
+      const stalled: MessageConnection[] = [];
       const provider = new CopilotCompletionProvider(() => connection, () => ({ tabSize: 2, insertSpaces: true }),
-        () => true, { writeTimeoutMs: 20, onStalled: rpc => { assert.equal(rpc, first.rpc); stalled++; } });
+        () => true, { writeTimeoutMs: 20, onStalled: rpc => { stalled.push(rpc); } });
       if (method !== "textDocument/didOpen") await provider.complete({ prefix: "a", suffix: "" }, signal());
-      const original = first.rpc.sendNotification.bind(first.rpc);
-      let release!: () => void;
-      first.rpc.sendNotification = ((name: string, ...args: unknown[]) => name === method
-        ? new Promise<void>(resolve => { release = resolve; }) : (original as any)(name, ...args)) as typeof first.rpc.sendNotification;
-      if (method === "textDocument/didClose") await provider.close();
-      else assert.equal(await provider.complete({ prefix: "ab", suffix: "" }, signal()), null);
-      assert.equal(stalled, 1);
+      const blockedWrite = holdNotification(first.rpc, method);
+      assert.equal(await provider.complete({ prefix: "ab", suffix: "" }, signal()), null);
+      assert.deepEqual(stalled, [first.rpc]);
       assert.equal(await provider.complete({ prefix: "not sent", suffix: "" }, signal()), null);
-      connection = second.rpc;
-      if (method !== "textDocument/didClose") {
-        assert.equal(await provider.complete({ prefix: "replacement", suffix: "" }, signal()), "next");
-        assert.equal(second.calls[0]!.params.textDocument.version, 1);
-        release(); // A late write must not overwrite the replacement session's document.
-        await provider.complete({ prefix: "replacement!", suffix: "" }, signal());
-        assert.equal(second.calls.find(call => call.method === "textDocument/didChange")!.params.textDocument.version, 2);
-      } else release();
+
+      connection = replacement.rpc;
+      assert.equal(await provider.complete({ prefix: "replacement", suffix: "" }, signal()), "next");
+      assert.equal(replacement.calls[0]!.params.textDocument.version, 1);
+      blockedWrite.settle(); // Late settlement cannot overwrite the replacement snapshot.
+      await provider.complete({ prefix: "replacement!", suffix: "" }, signal());
+      assert.equal(replacement.calls.find(call => call.method === "textDocument/didChange")!.params.textDocument.version, 2);
       await provider.close();
     });
   }
+
+  it("reports a blocked didClose write and leaves the provider closed", async () => {
+    const first = fixture(), replacement = fixture();
+    let connection = first.rpc;
+    const stalled: MessageConnection[] = [];
+    const provider = new CopilotCompletionProvider(() => connection, () => ({ tabSize: 2, insertSpaces: true }),
+      () => true, { writeTimeoutMs: 20, onStalled: rpc => { stalled.push(rpc); } });
+    await provider.complete({ prefix: "a", suffix: "" }, signal());
+    const blockedClose = holdNotification(first.rpc, "textDocument/didClose");
+    await provider.close();
+    assert.deepEqual(stalled, [first.rpc]);
+    blockedClose.settle();
+
+    connection = replacement.rpc;
+    assert.equal(await provider.complete({ prefix: "replacement", suffix: "" }, signal()), null);
+    assert.deepEqual(replacement.calls, []);
+  });
 
   it("bypasses a blocked old connection immediately and skips superseded queued context", async () => {
     const first = fixture(), second = fixture();
