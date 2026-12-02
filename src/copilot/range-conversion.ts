@@ -23,13 +23,11 @@ function offsetAt(text: string, position: Position): number | null {
   return offset;
 }
 
-/** Preserve replacement semantics using insertion only; never guess at suffix overlap. */
-export function insertionFromCompletion(context: CompletionContext, item: unknown): string | null {
+/** Verify replacement semantics against normalized context, before applying editor rules. */
+export function extractInsertion({ prefix, suffix }: CompletionContext, item: unknown): string | null {
   if (!item || typeof item !== "object") return null;
   const { insertText, range } = item as { insertText?: unknown; range?: CompletionRange };
   if (typeof insertText !== "string" || !range) return null;
-  const prefix = normalizeNewlines(context.prefix);
-  const suffix = normalizeNewlines(context.suffix);
   const document = prefix + suffix;
   const start = offsetAt(document, range.start);
   const end = offsetAt(document, range.end);
@@ -43,6 +41,15 @@ export function insertionFromCompletion(context: CompletionContext, item: unknow
     if (!text.endsWith(after)) return null;
     text = text.slice(0, -after.length);
   }
+  return text;
+}
+
+/** Preserve replacement semantics using insertion only; never guess at suffix overlap. */
+export function insertionFromCompletion(context: CompletionContext, item: unknown): string | null {
+  const prefix = normalizeNewlines(context.prefix);
+  const suffix = normalizeNewlines(context.suffix);
+  const text = extractInsertion({ prefix, suffix }, item);
+  if (text === null) return null;
   // An un-ranged suffix echo is not useful; partial/unproven overlaps stay unchanged.
   if (suffix && text === suffix) return null;
   const lineEnd = suffix.indexOf("\n");
