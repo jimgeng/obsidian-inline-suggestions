@@ -1,5 +1,6 @@
 import { CancellationTokenSource, MessageConnection } from "vscode-jsonrpc";
 import { CompletionContext, CompletionProvider } from "../completion-provider";
+import { mathRetryInsertion, projectMathCloser } from "./math-retry";
 import { insertionFromCompletion, normalizeNewlines, positionAt } from "./range-conversion";
 
 export interface FormattingOptions { tabSize: number; insertSpaces: boolean }
@@ -11,6 +12,7 @@ export interface CompletionTransportOptions {
 interface DocumentSnapshot {
   readonly text: string;
   readonly version: number;
+  readonly transient?: true;
 }
 
 interface DocumentSession {
@@ -104,7 +106,7 @@ export class CopilotCompletionProvider implements CompletionProvider {
     return !this.closed && this.enabled() && revision === this.revision;
   }
 
-  private syncDocument(session: DocumentSession, text: string, isFresh: () => boolean): Promise<DocumentSnapshot | undefined> {
+  private syncDocument(session: DocumentSession, text: string, isFresh: () => boolean, transient?: true): Promise<DocumentSnapshot | undefined> {
     return this.enqueue(session, async () => {
       if (!isFresh()) return;
       const previous = session.document;
@@ -126,7 +128,10 @@ export class CopilotCompletionProvider implements CompletionProvider {
           textDocument: { uri: this.uri, version },
           contentChanges: [{ range: { start: positionAt(previous.text, start), end: positionAt(previous.text, oldEnd) }, text: text.slice(start, newEnd) }],
         });
-        if (!session.retired) session.document = { text, version };
+        if (!session.retired) session.document = { text, version, transient };
+      } else if (previous.transient && !transient) {
+        // An ordinary sync owns this text now, even without a wire change.
+        session.document = { text, version: previous.version };
       }
       return session.document;
     });
@@ -164,22 +169,50 @@ export class CopilotCompletionProvider implements CompletionProvider {
       const session = this.currentSession();
       if (!session) return null;
       const prefix = normalizeNewlines(context.prefix);
+      const suffix = normalizeNewlines(context.suffix);
       const isFresh = () => !controller.signal.aborted && this.isCurrentRevision(revision);
-      const document = await this.syncDocument(session, prefix + normalizeNewlines(context.suffix), isFresh);
+      const document = await this.syncDocument(session, prefix + suffix, isFresh);
       if (!document) return null;
-      const isCurrentSnapshot = () => isFresh() && !session.retired
-        && session.document === document && session.rpc === this.connection();
-      if (!isCurrentSnapshot()) return null;
-      await this.focusSession(session, isCurrentSnapshot);
-      if (!isCurrentSnapshot()) return null;
-      const response = await Promise.race([session.rpc.sendRequest<unknown>("textDocument/inlineCompletion", {
-        textDocument: { uri: this.uri, version: document.version },
-        position: positionAt(prefix, prefix.length),
-        context: { triggerKind: 2 }, formattingOptions: this.formatting(),
-      }, token.token), session.cancelled]);
-      if (!isCurrentSnapshot()) return null;
-      const items = (response as { items?: unknown[] } | null)?.items;
-      if (!Array.isArray(items)) return null;
+      const isCurrent = (snapshot: DocumentSnapshot) => isFresh() && !session.retired
+        && session.document === snapshot && session.rpc === this.connection();
+      if (!isCurrent(document)) return null;
+      await this.focusSession(session, () => isCurrent(document));
+      if (!isCurrent(document)) return null;
+      const fetchItems = async (snapshot: DocumentSnapshot) => {
+        const response = await Promise.race([session.rpc.sendRequest<unknown>("textDocument/inlineCompletion", {
+          textDocument: { uri: this.uri, version: snapshot.version },
+          position: positionAt(prefix, prefix.length),
+          context: { triggerKind: 2 }, formattingOptions: this.formatting(),
+        }, token.token), session.cancelled]);
+        return (response as { items?: unknown[] } | null)?.items;
+      };
+      const items = await fetchItems(document);
+      if (!isCurrent(document) || !Array.isArray(items)) return null;
+      if (items.length === 0) {
+        const normalized = { prefix, suffix };
+        const retry = projectMathCloser(normalized);
+        if (!retry) return null;
+        let projected: DocumentSnapshot | undefined;
+        let restored: DocumentSnapshot | undefined;
+        let text: string | null = null;
+        try {
+          // Await the write itself, not cancellation: even a cancelled write can commit.
+          projected = await this.syncDocument(session, prefix + retry.projected.suffix, () => isCurrent(document), true);
+          if (!projected || !isCurrent(projected)) return null;
+          const fallback = await Promise.race([fetchItems(projected), aborted]);
+          if (!isCurrent(projected) || !Array.isArray(fallback)) return null;
+          for (const item of fallback) {
+            text = mathRetryInsertion(normalized, retry, item);
+            if (text !== null) break;
+          }
+        } finally {
+          if (projected) {
+            // The queue arbitrates ownership, not the request revision. Close discards the snapshot.
+            restored = await this.syncDocument(session, document.text, () => !this.closed && session.document === projected);
+          }
+        }
+        return restored && isCurrent(restored) ? text : null;
+      }
       for (const item of items) {
         const text = insertionFromCompletion(context, item);
         if (text !== null) return text;

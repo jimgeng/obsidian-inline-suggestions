@@ -15,7 +15,7 @@ async function until(predicate: () => boolean) {
   }
   assert.fail("Timed out waiting for protocol event");
 }
-function fixture() {
+function fixture(transport?: ConstructorParameters<typeof CopilotCompletionProvider>[3]) {
   const a = new PassThrough(), b = new PassThrough();
   const rpc = createMessageConnection(new StreamMessageReader(a), new StreamMessageWriter(b));
   const peer = createMessageConnection(new StreamMessageReader(b), new StreamMessageWriter(a));
@@ -27,20 +27,45 @@ function fixture() {
   });
   let ready = true;
   let formatting = { tabSize: 4, insertSpaces: false };
-  const provider = new CopilotCompletionProvider(() => ready ? rpc : undefined, () => formatting);
+  const provider = new CopilotCompletionProvider(() => ready ? rpc : undefined, () => formatting, undefined, transport);
   rpc.listen(); peer.listen();
   cleanups.push(() => { rpc.dispose(); peer.dispose(); });
   return { rpc, peer, provider, calls, setReady(value: boolean) { ready = value; }, setFormatting(value: typeof formatting) { formatting = value; } };
 }
 const signal = () => new AbortController().signal;
+const inline = "textDocument/inlineCompletion";
+const change = "textDocument/didChange";
+const equation = { prefix: "Energy $E = ", suffix: "$" };
 
-// Hold the write promise without delivering the intercepted notification.
-function holdNotification(rpc: MessageConnection, method: string) {
+function holdMathRetry(f: ReturnType<typeof fixture>) {
+  let release: (() => void) | undefined;
+  let cancelled = false;
+  f.peer.onRequest(inline, (params, token) => {
+    f.calls.push({ method: inline, params });
+    if (params.textDocument.version === 1) return { items: [] };
+    token.onCancellationRequested(() => { cancelled = true; });
+    return new Promise(resolve => {
+      release = () => resolve({ items: [{ insertText: "mc^2$ prose", range: { start: params.position, end: params.position } }] });
+    });
+  });
+  return {
+    started: () => release !== undefined,
+    cancelled: () => cancelled,
+    release() { assert.ok(release); release(); },
+  };
+}
+
+// Hold the first matching write. Optionally deliver it when released.
+function holdNotification(rpc: MessageConnection, method: string, deliverOnSettle = false) {
   const send = rpc.sendNotification.bind(rpc);
   let settle: (() => void) | undefined;
-  rpc.sendNotification = ((name: unknown, ...args: unknown[]) => name === method
-    ? new Promise<void>(resolve => { settle = resolve; })
-    : Reflect.apply(send, rpc, [name, ...args])) as typeof rpc.sendNotification;
+  rpc.sendNotification = ((name: unknown, ...args: unknown[]) => {
+    const deliver = () => Reflect.apply(send, rpc, [name, ...args]);
+    if (name !== method || settle) return deliver();
+    return new Promise<void>((resolve, reject) => {
+      settle = () => { if (deliverOnSettle) void deliver().then(resolve, reject); else resolve(); };
+    });
+  }) as typeof rpc.sendNotification;
   return {
     started: () => settle !== undefined,
     settle() { assert.ok(settle); settle(); },
@@ -351,6 +376,203 @@ describe("Copilot completion provider (real JSON-RPC, mock server)", () => {
     assert.equal(f.calls.filter(call => call.method === "textDocument/didOpen").length, 1);
     assert.equal(f.calls[0]!.params.textDocument.text, "latest");
     await f.provider.close();
+  });
+
+  for (const closer of ["$", "$$"]) {
+    it(`retries before a final ${closer} on the same URI and restores exact normalized text`, async () => {
+      const f = fixture();
+      const context = { prefix: `Synthetic\r\n${closer}E = `, suffix: `\t ${closer}  \t\r\nLater $note$` };
+      f.peer.onRequest(inline, params => {
+        f.calls.push({ method: inline, params });
+        return params.textDocument.version === 1 ? { items: [] } : {
+          items: [
+            { insertText: "unsafe\t", range: { start: params.position, end: { ...params.position, character: params.position.character + 1 } } },
+            { insertText: `mc^2${closer} generated prose\nMore`, range: { start: params.position, end: params.position } },
+          ],
+        };
+      });
+      const insertion = await f.provider.complete(context, signal());
+      assert.equal(insertion, "mc^2");
+      assert.equal(context.prefix + insertion + context.suffix, `Synthetic\r\n${closer}E = mc^2\t ${closer}  \t\r\nLater $note$`);
+      await until(() => f.calls.length === 6);
+      assert.deepEqual(f.calls.map(c => c.method), ["textDocument/didOpen", "textDocument/didFocus", inline, change, inline, change]);
+      const uri = f.calls[0]!.params.textDocument.uri;
+      assert.deepEqual(f.calls[0]!.params.textDocument, {
+        uri, version: 1, languageId: "markdown", text: `Synthetic\n${closer}E = \t ${closer}  \t\nLater $note$`,
+      });
+      const position = { line: 1, character: closer.length + 4 };
+      const closerStart = { line: 1, character: position.character + 2 };
+      const closerEnd = { line: 1, character: closerStart.character + closer.length };
+      assert.deepEqual(f.calls[3]!.params, {
+        textDocument: { uri, version: 2 }, contentChanges: [{ range: { start: closerStart, end: closerEnd }, text: "" }],
+      });
+      assert.deepEqual(f.calls[5]!.params, {
+        textDocument: { uri, version: 3 }, contentChanges: [{ range: { start: closerStart, end: closerStart }, text: closer }],
+      });
+      for (const [call, version] of [[f.calls[2]!, 1], [f.calls[4]!, 2]] as const) {
+        assert.deepEqual(call.params.textDocument, { uri, version });
+        assert.deepEqual(call.params.position, position);
+      }
+    });
+  }
+
+  it("only retries a matching equation when normal completion returns an empty items array", async () => {
+    for (const [context, response, expected] of [
+      [{ prefix: "prose ", suffix: "$" }, { items: [] }, null],
+      [equation, { items: [null] }, null],
+      [equation, null, null],
+      [equation, { items: {} }, null],
+      [equation, new ResponseError(-32802, "cancelled"), null],
+      [equation, { items: [{ insertText: "normal$ item", range: { start: { line: 0, character: equation.prefix.length }, end: { line: 0, character: equation.prefix.length } } }] }, "normal$ item"],
+    ] as const) {
+      const f = fixture();
+      f.peer.onRequest(inline, params => {
+        f.calls.push({ method: inline, params });
+        if (response instanceof ResponseError) throw response;
+        return response;
+      });
+      assert.equal(await f.provider.complete(context, signal()), expected);
+      assert.deepEqual(f.calls.map(c => c.method), ["textDocument/didOpen", "textDocument/didFocus", inline]);
+    }
+  });
+
+  it("restores after an empty or failing retry without making a third request", async () => {
+    for (const failed of [false, true]) {
+      const f = fixture();
+      f.peer.onRequest(inline, params => {
+        f.calls.push({ method: inline, params });
+        if (failed && params.textDocument.version > 1) throw new ResponseError(-32603, "server error");
+        return { items: [] };
+      });
+      assert.equal(await f.provider.complete(equation, signal()), null);
+      await f.provider.close();
+      await until(() => f.calls.at(-1)?.method === "textDocument/didClose");
+      assert.deepEqual(f.calls.map(c => c.method), ["textDocument/didOpen", "textDocument/didFocus", inline,
+        change, inline, change, "textDocument/didClose"]);
+      assert.equal(f.calls[5]!.params.contentChanges[0].text, "$");
+    }
+  });
+
+  it("restores only the already-synced delimiter if a newer sync is disallowed", async () => {
+    const f = fixture();
+    let enabled = true;
+    const provider = new CopilotCompletionProvider(() => f.rpc, () => ({ tabSize: 4, insertSpaces: true }), () => enabled);
+    const retry = holdMathRetry(f);
+    const result = provider.complete(equation, signal());
+    await until(retry.started);
+    enabled = false;
+    await provider.sync({ prefix: "new private note", suffix: "" });
+    retry.release();
+    assert.equal(await result, null);
+    await until(() => f.calls.filter(c => c.method === change).length === 2);
+    assert.equal(f.calls.at(-1)!.params.contentChanges[0].text, "$");
+  });
+
+  it("restores after cancelling a retry whose server ignores cancellation", async () => {
+    const f = fixture();
+    const retry = holdMathRetry(f);
+    const controller = new AbortController();
+    const result = f.provider.complete(equation, controller.signal);
+    await until(retry.started);
+    controller.abort();
+    assert.equal(await result, null);
+    await until(() => retry.cancelled() && f.calls.filter(c => c.method === change).length === 2);
+    assert.equal(f.calls.at(-1)!.params.contentChanges[0].text, "$");
+    retry.release();
+    await f.provider.sync(equation);
+    assert.equal(f.calls.filter(c => c.method === change).length, 2);
+  });
+
+  it("leaves a projected snapshot alone after ordinary sync claims the same text", async () => {
+    const f = fixture();
+    const retry = holdMathRetry(f);
+    const result = f.provider.complete(equation, signal());
+    await until(retry.started);
+    const withoutCloser = { ...equation, suffix: "" };
+    await f.provider.sync(withoutCloser);
+    retry.release();
+    assert.equal(await result, null);
+    await f.provider.sync(withoutCloser);
+    await f.provider.close();
+    await until(() => f.calls.at(-1)?.method === "textDocument/didClose");
+    assert.equal(f.calls.filter(c => c.method === change).length, 1);
+  });
+
+  it("does not undo a newer sync whose write is pending when the retry returns", async () => {
+    const f = fixture();
+    const retry = holdMathRetry(f);
+    const result = f.provider.complete(equation, signal());
+    await until(retry.started);
+    const held = holdNotification(f.rpc, change, true);
+    const newer = { ...equation, suffix: " new text" };
+    const sync = f.provider.sync(newer);
+    await until(held.started);
+    retry.release();
+    // A full RPC round trip ensures that the retry reply arrived while sync was blocked.
+    f.peer.onRequest("test/barrier", () => null);
+    await f.rpc.sendRequest("test/barrier");
+    held.settle();
+    await sync;
+    assert.equal(await result, null);
+    await f.provider.close();
+    await until(() => f.calls.at(-1)?.method === "textDocument/didClose");
+    assert.deepEqual(f.calls.filter(c => c.method === change).map(c => [c.params.textDocument.version, c.params.contentChanges[0].text]), [[2, ""], [3, " new text"]]);
+  });
+
+  for (const closeEarly of [false, true]) {
+    it(`${closeEarly ? "closes" : "restores"} an in-flight projection written after cancellation`, async () => {
+      const f = fixture();
+      const retry = holdMathRetry(f);
+      const held = holdNotification(f.rpc, change, true);
+      const controller = new AbortController();
+      const result = f.provider.complete(equation, controller.signal);
+      await until(held.started);
+      const closing = closeEarly ? f.provider.close() : undefined;
+      controller.abort();
+      assert.equal(await result, null);
+      held.settle();
+      await closing;
+      await until(() => f.calls.length >= 5);
+      assert.deepEqual(f.calls.map(c => c.method), ["textDocument/didOpen", "textDocument/didFocus", inline, change,
+        closeEarly ? "textDocument/didClose" : change]);
+      assert.equal(retry.started(), false);
+      if (closeEarly) assert.equal(await f.provider.complete(equation, signal()), null);
+      else assert.equal(f.calls[4]!.params.contentChanges[0].text, "$");
+    });
+  }
+
+  it("does not clean up on a replacement server", async () => {
+    const f = fixture(), replacement = fixture();
+    let connection = f.rpc;
+    const provider = new CopilotCompletionProvider(() => connection, () => ({ tabSize: 4, insertSpaces: true }));
+    const retry = holdMathRetry(f);
+    const pending = provider.complete(equation, signal());
+    await until(retry.started);
+    connection = replacement.rpc;
+    await provider.sync({ prefix: "new connection", suffix: "" });
+    assert.equal(await pending, null);
+    retry.release();
+    await until(() => replacement.calls.length > 0);
+    assert.deepEqual(replacement.calls.map(c => c.method), ["textDocument/didOpen"]);
+    assert.equal(f.calls.filter(c => c.method === change).length, 1);
+  });
+
+  it("suppresses a usable retry and retires the transport if restore fails", async () => {
+    const stalled: MessageConnection[] = [];
+    const f = fixture({ onStalled: rpc => stalled.push(rpc) });
+    const retry = holdMathRetry(f);
+    const pending = f.provider.complete(equation, signal());
+    await until(retry.started);
+    // Send rejection rather than waiting for the production timeout.
+    f.rpc.sendNotification = ((method: unknown) => {
+      assert.equal(method, change);
+      return Promise.reject(new Error("restore write failed"));
+    }) as typeof f.rpc.sendNotification;
+    retry.release();
+    assert.equal(await pending, null);
+    assert.deepEqual(stalled, [f.rpc]);
+    assert.equal(await f.provider.complete(equation, signal()), null);
+    assert.equal(f.calls.filter(c => c.method === change).length, 1);
   });
 
   it("normalizes document newlines and avoids splitting changed surrogate pairs", async () => {
