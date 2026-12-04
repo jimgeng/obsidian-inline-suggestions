@@ -26,8 +26,11 @@ export function projectMathCloser({ prefix, suffix }: CompletionContext): MathRe
   const current = lines.pop()!;
   if (!leading && (current.endsWith("$") || isEscaped(current, current.length))) return null;
   // Frontmatter and an open HTML comment are not Markdown math content.
-  if ((/^\uFEFF?---[ \t]*$/.test(lines[0] ?? "")
-    && !lines.slice(1).some(line => /^(?:---|\.\.\.)[ \t]*$/.test(line)))
+  const hasFrontmatter = /^\uFEFF?---[ \t]*$/.test(lines[0] ?? "");
+  const frontmatterEnd = hasFrontmatter
+    ? lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)[ \t]*$/.test(line))
+    : -1;
+  if ((hasFrontmatter && frontmatterEnd === -1)
     || prefix.lastIndexOf("<!--") > prefix.lastIndexOf("-->")) return null;
 
   const fenceMarker = /^[ \t]*((?:(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+))*)(`{3,}|~{3,})(.*)$/;
@@ -35,7 +38,12 @@ export function projectMathCloser({ prefix, suffix }: CompletionContext): MathRe
   let fence: string | undefined;
   let codeWidth = 0;
   let display: "open" | "ambiguous" | undefined;
-  for (const line of lines) {
+  let inHtmlComment = false;
+  let displayAllowsAttachedCloser = false;
+  for (const [index, line] of lines.entries()) {
+    const commentOpen = line.lastIndexOf("<!--");
+    const commentClose = line.lastIndexOf("-->");
+    if (commentOpen >= 0 || commentClose >= 0) inHtmlComment = commentOpen > commentClose;
     const marker = fenceMarker.exec(line);
     if (fence) {
       if (marker && !marker[1] && !indented.test(line) && marker[2]![0] === fence[0]
@@ -50,8 +58,19 @@ export function projectMathCloser({ prefix, suffix }: CompletionContext): MathRe
       continue;
     }
     if (!codeWidth && /^ {0,3}\$\$[ \t]*$/.test(line)) {
-      if (display !== "ambiguous") display = display ? undefined : "open";
+      if (display !== "ambiguous") {
+        display = display ? undefined : "open";
+        displayAllowsAttachedCloser = display === "open" && index > frontmatterEnd && !inHtmlComment;
+      }
       continue;
+    }
+    if (display === "open" && displayAllowsAttachedCloser && !inHtmlComment && !indented.test(line)) {
+      // Allow just one dollar run, attached to content at the end of the line.
+      const attached = /^([^$`]*[^\s$`])\$\$[ \t]*$/.exec(line);
+      if (attached && !isEscaped(line, attached[1]!.length)) {
+        display = undefined;
+        continue;
+      }
     }
     if (display && /[$`]/.test(line)) display = "ambiguous";
     if (!display && line.includes("$$")) {

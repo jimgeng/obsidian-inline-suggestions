@@ -19,12 +19,33 @@ describe("Copilot math-only retry", () => {
     }
   });
 
+  it("retries a later equation after a multiline display closes on its last content line", () => {
+    for (const lastLine of ["Y = x$$", "}_{\\text{movies}}$$\t "]) {
+      const prefix = `$$\n${lastLine}\n### Example\n$$ f(z)`;
+      assert.deepEqual(projectMathCloser({ prefix, suffix: " $$\nKeep this" }), {
+        closer: "$$", projected: { prefix, suffix: " \nKeep this" },
+      });
+    }
+  });
+
+  it("does not recover from unsafe or ambiguous attached display closers", () => {
+    for (const earlier of [
+      "$$\nY = x\\$$", "$$\nY = x$$$", "$$\n$x + y$$", "$$\nx$$ + y$$",
+      "$$\nY = x$$ and prose", "$$\nY = x $$", "$$\n    Y = x$$", "$$\n`x`$$",
+      "$$\n```md\nx$$\n```", "$$\n<!--\nx$$\n-->", "<!--\n$$\n-->\nx$$",
+      "---\n$$\nx$$\n---", "$$\n$x\ny$$\n$$",
+    ]) {
+      assert.equal(projectMathCloser({ prefix: `${earlier}\n### Example\n$$ f(z)`, suffix: " $$" }), null, earlier);
+    }
+  });
+
   it("does not treat ordinary text or ambiguous math/code as an equation", () => {
     for (const [prefix, suffix] of [
       ["text ", "$"], ["text $x", "$ and prose"], ["text $x", "\n$"],
       ["price $5 to ", "$"], ["price $.50 and ", "$"], ["price $ -5 to ", "$"], ["price $−5 to ", "$"],
       ["text \\$x", "$"], ["text $x\\", "$"], ["text $", "$"], ["text $$x", "$$$"],
       ["text $$$x", "$$"], ["text $$x", "$"], ["text $x and $y", "$"],
+      ["$$ f(x) = \\sum_{i=", "} $$"],
       ["`text $x", "$"], ["`before\ntext $x", "$"], ["```md\ntext $x", "$"], ["~~~\ntext $x", "$"],
       [">```md\n> text $x", "$"], ["    $code", "$"], ["-     $code", "$"], ["~~~ $code", "$"],
       ["---\ntitle: $x", "$"], ["<!--\ntext $x", "$"],
