@@ -26,21 +26,58 @@ export function projectMathCloser({ prefix, suffix }: CompletionContext): MathRe
   const current = lines.pop()!;
   if (!leading && (current.endsWith("$") || isEscaped(current, current.length))) return null;
   // Frontmatter and an open HTML comment are not Markdown math content.
-  if ((/^\uFEFF?---[ \t]*$/.test(lines[0] ?? "")
-    && !lines.slice(1).some(line => /^(?:---|\.\.\.)[ \t]*$/.test(line)))
-    || prefix.lastIndexOf("<!--") > prefix.lastIndexOf("-->")) return null;
+  const hasFrontmatter = /^\uFEFF?---[ \t]*$/.test(lines[0] ?? "");
+  const frontmatterEnd = hasFrontmatter
+    ? lines.findIndex((line, index) => index > 0 && /^(?:---|\.\.\.)[ \t]*$/.test(line))
+    : -1;
+  // Preserve the conservative rejection of math-like frontmatter without letting
+  // its contents affect the Markdown scanner below.
+  if (hasFrontmatter && (frontmatterEnd === -1
+    || lines.slice(1, frontmatterEnd).some(line => line.includes("$$")))) return null;
 
   const fenceMarker = /^[ \t]*((?:(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+))*)(`{3,}|~{3,})(.*)$/;
   const indented = /^(?: {4}| {0,3}\t)/;
   let fence: string | undefined;
   let codeWidth = 0;
   let display: "open" | "ambiguous" | undefined;
-  for (const line of lines) {
+  let inHtmlComment = false;
+  let displayAllowsAttachedCloser = false;
+  for (const [index, line] of lines.entries()) {
+    if (index <= frontmatterEnd) continue;
     const marker = fenceMarker.exec(line);
     if (fence) {
       if (marker && !marker[1] && !indented.test(line) && marker[2]![0] === fence[0]
         && marker[2]!.length >= fence.length && !marker[3]!.trim()) fence = undefined;
       continue;
+    }
+    // Ignore comment-only lines before interpreting fences or math. Mixed
+    // comment/content syntax is deliberately left undecided, as is a line
+    // where an existing code span and a comment marker could interact.
+    if (inHtmlComment || line.includes("<!--") || line.includes("-->")) {
+      if (codeWidth) {
+        if (line.includes("`")) return null;
+      } else {
+        let rest = line;
+        while (rest.length) {
+          if (inHtmlComment) {
+            const end = rest.indexOf("-->");
+            if (end < 0) break;
+            inHtmlComment = false;
+            rest = rest.slice(end + 3);
+          } else {
+            const start = rest.indexOf("<!--");
+            if (start < 0) {
+              if (rest.trim()) return null;
+              break;
+            }
+            if (rest.slice(0, start).trim()) return null;
+            inHtmlComment = true;
+            rest = rest.slice(start + 4);
+          }
+        }
+        if (display) display = "ambiguous";
+        continue;
+      }
     }
     if (marker && !codeWidth) {
       // Do not try to decide where a nested fence's container ends.
@@ -50,8 +87,19 @@ export function projectMathCloser({ prefix, suffix }: CompletionContext): MathRe
       continue;
     }
     if (!codeWidth && /^ {0,3}\$\$[ \t]*$/.test(line)) {
-      if (display !== "ambiguous") display = display ? undefined : "open";
+      if (display !== "ambiguous") {
+        display = display ? undefined : "open";
+        displayAllowsAttachedCloser = display === "open" && index > frontmatterEnd && !inHtmlComment;
+      }
       continue;
+    }
+    if (display === "open" && displayAllowsAttachedCloser && !inHtmlComment && !indented.test(line)) {
+      // Allow just one dollar run, attached to content at the end of the line.
+      const attached = /^([^$`]*[^\s$`])\$\$[ \t]*$/.exec(line);
+      if (attached && !isEscaped(line, attached[1]!.length)) {
+        display = undefined;
+        continue;
+      }
     }
     if (display && /[$`]/.test(line)) display = "ambiguous";
     if (!display && line.includes("$$")) {
@@ -69,7 +117,8 @@ export function projectMathCloser({ prefix, suffix }: CompletionContext): MathRe
     }
   }
 
-  if (fence || codeWidth || current.includes("`") || fenceMarker.test(current) || /^ {0,3}>/.test(current)) return null;
+  if (fence || codeWidth || inHtmlComment || current.includes("<!--") || current.includes("-->")
+    || current.includes("`") || fenceMarker.test(current) || /^ {0,3}>/.test(current)) return null;
   if (display) {
     if (display !== "open" || closer !== "$$" || current.includes("$")) return null;
   } else {
