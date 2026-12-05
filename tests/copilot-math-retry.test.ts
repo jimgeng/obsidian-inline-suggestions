@@ -39,6 +39,20 @@ describe("Copilot math-only retry", () => {
     }
   });
 
+  it("does not let comments or frontmatter create phantom displays or fences", () => {
+    for (const prefix of [
+      "$$\nx$$\n\n<!--\n$$\n-->\n\nnot math",
+      "<!--\n```\n-->\n\n```\n$$\nx$$\n$$ f(z)",
+      "---\nnote: |\n  ```\n---\n\n```\n$$\nx$$\n$$ f(z)",
+      "<!--\n```\n-->\n$$\nx$$\nprose <!-- mixed -->",
+    ]) {
+      assert.equal(projectMathCloser({ prefix, suffix: " $$" }), null, prefix);
+    }
+    const prefix = "```\n<!--\n```\n$$\nx$$\n$$ f(z)";
+    // An unmatched comment marker inside a closed fence must not hide math.
+    assert.notEqual(projectMathCloser({ prefix, suffix: " $$" }), null);
+  });
+
   it("does not treat ordinary text or ambiguous math/code as an equation", () => {
     for (const [prefix, suffix] of [
       ["text ", "$"], ["text $x", "$ and prose"], ["text $x", "\n$"],
